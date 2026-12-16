@@ -24,6 +24,20 @@ function formatPrice(value: number | string | undefined): string {
 const SHOPEE_MOBILE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
 
+// Shopee's share-preview renderer only serves product og tags to messaging-app
+// crawlers. This UA gets the real product title/image straight from the short
+// link page, with no product-page request at all.
+const SHARE_PREVIEW_UA = "TelegramBot (like TwitterBot)";
+
+function readOgTag(html: string, property: string): string {
+  const re = new RegExp(
+    `<meta[^>]+(?:property=["']${property}["'][^>]+content=["']([^"']+)["']|content=["']([^"']+)["'][^>]+property=["']${property}["'])`,
+    "i"
+  );
+  const match = html.match(re);
+  return match ? match[1] || match[2] || "" : "";
+}
+
 function extractIdsFromRedirectUrl(url: string, htmlContent?: string): { shopId?: string; itemId?: string } | null {
   try {
     // 1. Try URL path matching
@@ -58,6 +72,36 @@ export async function scrapeShopeePage(url: string): Promise<ShopeeScrapeResult>
 
   try {
     console.log(`[SHOPEE SCRAPER] Resolving short link: ${url}...`);
+
+    // Fast path: Shopee renders the product's og tags on the short-link page
+    // itself for messaging-app crawlers (Telegram/WhatsApp/Twitter). This is a
+    // ~2KB response, needs no product-page visit, and keeps working where the
+    // product page is blocked. facebookexternalhit is NOT in that allowlist.
+    try {
+      const previewRes = await fetch(url, {
+        headers: { "User-Agent": SHARE_PREVIEW_UA },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (previewRes.ok) {
+        const previewHtml = await previewRes.text();
+        const previewTitle = readOgTag(previewHtml, "og:title");
+        const previewImage = readOgTag(previewHtml, "og:image");
+        const isGenericPreview = !previewTitle || previewTitle.includes("Situs Belanja Online Terlengkap");
+        console.log(`[SHOPEE SCRAPER] Share preview HTTP ${previewRes.status} | title="${previewTitle.slice(0, 80)}"`);
+        if (!isGenericPreview) {
+          const cleanName = cleanTitleFromOG(previewTitle);
+          console.log(`[SHOPEE SCRAPER SUCCESS] Share preview: "${cleanName}" | Image: ${previewImage}`);
+          return {
+            name: cleanName,
+            price: "Cek Promo",
+            imageUrl: previewImage || undefined,
+            platform: "SHOPEE",
+          };
+        }
+      }
+    } catch (e: any) {
+      console.warn("[SHOPEE SCRAPER] Share preview failed:", e.message);
+    }
 
     let targetUrl = url;
     let initialHtml = "";
@@ -109,11 +153,8 @@ export async function scrapeShopeePage(url: string): Promise<ShopeeScrapeResult>
         });
 
         const socialHtml = await socialRes.text();
-        const socialTitleMatch = socialHtml.match(/<meta[^>]+(?:property=["']og:title["'][^>]+content=["']([^"']+)["']|content=["']([^"']+)["'][^>]+property=["']og:title["'])/i);
-        const socialImageMatch = socialHtml.match(/<meta[^>]+(?:property=["']og:image["'][^>]+content=["']([^"']+)["']|content=["']([^"']+)["'][^>]+property=["']og:image["'])/i);
-
-        const realTitle = socialTitleMatch ? (socialTitleMatch[1] || socialTitleMatch[2]) : "";
-        const realImage = socialImageMatch ? (socialImageMatch[1] || socialImageMatch[2]) : "";
+        const realTitle = readOgTag(socialHtml, "og:title");
+        const realImage = readOgTag(socialHtml, "og:image");
 
         const isGenericTitle = !realTitle || realTitle.includes("Situs Belanja Online Terlengkap");
         const isGenericImage = !realImage || realImage.includes("ios_icon") || realImage.includes("splash_screen");
