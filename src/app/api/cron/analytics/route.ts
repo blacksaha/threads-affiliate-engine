@@ -2,6 +2,16 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
+
+// The endpoint used to walk every published post, one external API call at a
+// time. With a few hundred posts that never finished inside the function's
+// lifetime, so the GitHub Action that calls it timed out every run. It now
+// works on a bounded, stalest-first slice per tick and stops on a wall clock.
+const SYNC_BATCH_SIZE = 20;
+const STALE_AFTER_MS = 60 * 60 * 1000; // don't re-read a post more than hourly
+const TIME_BUDGET_MS = 35 * 1000; // leave headroom before the 60s hard limit
+const FETCH_TIMEOUT_MS = 10 * 1000;
 
 const rateLimitMap = new Map<string, { count: number; firstReq: number }>();
 
@@ -38,13 +48,26 @@ export async function GET(request: Request) {
     }
   }
 
+  const startedAt = Date.now();
+  const staleBefore = new Date(startedAt - STALE_AFTER_MS);
+
+  // Bounded, stalest-first slice: only posts that are due a refresh. Posts
+  // without an analytics row yet, or whose last sync is older than an hour,
+  // come first so the feedback loop keeps rotating through the whole backlog
+  // instead of re-reading the same newest posts forever.
   const publishedPosts = await prisma.contentPost.findMany({
     where: {
       status: 'PUBLISHED',
+      OR: [
+        { analytics: { is: null } },
+        { analytics: { lastSyncedAt: { lt: staleBefore } } },
+      ],
     },
     include: {
       analytics: true,
     },
+    orderBy: { publishedAt: 'asc' },
+    take: SYNC_BATCH_SIZE,
   });
 
   if (publishedPosts.length === 0) {
@@ -59,6 +82,13 @@ export async function GET(request: Request) {
   const results = [];
 
   for (const post of publishedPosts) {
+    // Stop early rather than get killed mid-write: whatever is left is picked
+    // up by the next tick, because those rows are still stale.
+    if (Date.now() - startedAt > TIME_BUDGET_MS) {
+      console.warn(`[ANALYTICS] Time budget reached after ${results.length} post(s); deferring the rest.`);
+      break;
+    }
+
     // Dynamic token fetch per user to support true multi-tenant
     const postSettings = await prisma.automationSettings.findUnique({
       where: { userId: post.userId }
@@ -75,7 +105,7 @@ export async function GET(request: Request) {
         if (post.threadsPostId && accessToken && !post.threadsPostId.startsWith('mock_')) {
             try {
                 const url = `https://graph.threads.net/v1.0/${post.threadsPostId}/insights?metric=views,likes,replies,reposts,quotes&access_token=${accessToken}`;
-                const res = await fetch(url);
+                const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
                 if (res.ok) {
                     const json = await res.json();
                     const metricsMap: Record<string, number> = {};
@@ -103,7 +133,7 @@ export async function GET(request: Request) {
                 });
                 if (fbAccount?.accessToken) {
                     const fbUrl = `https://graph.facebook.com/v21.0/${post.facebookPostId}?fields=shares,reactions.summary(true),comments.summary(true)&access_token=${fbAccount.accessToken}`;
-                    const fbRes = await fetch(fbUrl);
+                    const fbRes = await fetch(fbUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
                     if (fbRes.ok) {
                         const fbJson = await fbRes.json();
                         // Note: FB API doesn't easily expose views for page feed posts via simple endpoints without page metrics
@@ -130,7 +160,8 @@ export async function GET(request: Request) {
                 if (xAccount?.accessToken) {
                     const xUrl = `https://api.twitter.com/2/tweets?ids=${post.xPostId}&tweet.fields=public_metrics`;
                     const xRes = await fetch(xUrl, {
-                        headers: { 'Authorization': `Bearer ${xAccount.accessToken}` }
+                        headers: { 'Authorization': `Bearer ${xAccount.accessToken}` },
+                        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
                     });
                     if (xRes.ok) {
                         const xJson = await xRes.json();
