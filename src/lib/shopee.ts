@@ -18,6 +18,12 @@ function formatPrice(value: number | string | undefined): string {
   return num.toLocaleString("id-ID");
 }
 
+// Shopee serves the server-rendered product page (og:title / og:image) only to
+// a real mobile browser agent. A social-crawler UA such as facebookexternalhit
+// now gets a 403, which is why product names silently came back empty.
+const SHOPEE_MOBILE_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
+
 function extractIdsFromRedirectUrl(url: string, htmlContent?: string): { shopId?: string; itemId?: string } | null {
   try {
     // 1. Try URL path matching
@@ -84,20 +90,22 @@ export async function scrapeShopeePage(url: string): Promise<ShopeeScrapeResult>
     // Step 2: Extract shopId & itemId
     const ids = extractIdsFromRedirectUrl(targetUrl, initialHtml);
 
-    // Step 3: Fetch Canonical Product page via Social Crawler UA (facebookexternalhit)
-    // Format a-i.shopId.itemId guarantees SSR rendering of og:image and og:title!
+    // Step 3: Fetch the product page with a real mobile browser agent.
+    // /product/{shopId}/{itemId} is server-rendered for mobile Safari and
+    // carries og:title + og:image, unlike the old a-i. URL fetched as a
+    // social crawler (which Shopee now answers with 403).
     if (ids?.itemId && ids.shopId) {
       console.log(`[SHOPEE SCRAPER] Extracted ShopID=${ids.shopId}, ItemID=${ids.itemId}`);
-      const canonicalUrl = `https://shopee.co.id/a-i.${ids.shopId}.${ids.itemId}`;
+      const canonicalUrl = `https://shopee.co.id/product/${ids.shopId}/${ids.itemId}`;
 
       try {
         const socialRes = await fetch(canonicalUrl, {
           headers: {
-            "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            "User-Agent": SHOPEE_MOBILE_UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8",
           },
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(10000),
         });
 
         const socialHtml = await socialRes.text();
@@ -110,13 +118,18 @@ export async function scrapeShopeePage(url: string): Promise<ShopeeScrapeResult>
         const isGenericTitle = !realTitle || realTitle.includes("Situs Belanja Online Terlengkap");
         const isGenericImage = !realImage || realImage.includes("ios_icon") || realImage.includes("splash_screen");
 
-        if (!isGenericTitle && !isGenericImage) {
+        console.log(`[SHOPEE SCRAPER] Product page HTTP ${socialRes.status} | title="${realTitle.slice(0, 80)}"`);
+
+        if (!isGenericTitle || !isGenericImage) {
           const cleanName = cleanTitleFromOG(realTitle);
           console.log(`[SHOPEE SCRAPER SUCCESS] Scraped: "${cleanName}" | Image: ${realImage}`);
           return {
-            name: cleanName,
+            name: isGenericTitle ? undefined : cleanName,
+            // Shopee does not server-render the price; it is loaded by JS after
+            // the page boots. A real price can only come from the share caption
+            // or the official Affiliate API.
             price: "Cek Promo",
-            imageUrl: realImage,
+            imageUrl: isGenericImage ? undefined : realImage,
             platform: "SHOPEE",
           };
         }
@@ -134,8 +147,16 @@ export async function scrapeShopeePage(url: string): Promise<ShopeeScrapeResult>
   }
 }
 
+function decodeHtmlEntities(text: string): string {
+  const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+  return text
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, code) => String.fromCharCode(parseInt(code, 16)))
+    .replace(/&([a-z]+);/gi, (entity, name) => named[name.toLowerCase()] ?? entity);
+}
+
 function cleanTitleFromOG(title: string): string {
-  return title
+  return decodeHtmlEntities(title)
     .replace(/^Jual\s+/i, "")
     .replace(/\|\s*Shopee\s*Indonesia.*$/i, "")
     .trim();

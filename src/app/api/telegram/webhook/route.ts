@@ -235,9 +235,9 @@ export async function POST(request: Request) {
         const extractedText = await callGemini(prompt, { deadlineMs: 20000, ...aiConfig });
         const parsed = JSON.parse(extractJson(extractedText));
 
-        await sendTelegramMessage(token, chatId, `📦 *Produk Terdeteksi!*\nNama: ${parsed.name}\nHarga: Rp ${parsed.price}\n\n⚙️ Memasukkan ke Pipeline Engine...`);
-
-        // Ambil gambar produk: Prioritaskan CDN resmi marketplace (Shopee/TikTok), fallback ke foto Telegram
+        // Ambil metadata produk SEBELUM memberi tahu user, supaya nama/harga
+        // yang ditampilkan adalah hasil final dan bukan placeholder generik.
+        // Prioritaskan CDN resmi marketplace (Shopee/TikTok), fallback ke foto Telegram.
         let finalImageUrl: string | null = null;
         if (parsed.affiliateUrl) {
           try {
@@ -246,12 +246,15 @@ export async function POST(request: Request) {
               finalImageUrl = scraped.imageUrl;
               console.log(`[WEBHOOK] Image URL from Marketplace CDN: ${finalImageUrl}`);
             }
-            if (!parsed.name || parsed.name === "Produk Shopee Promo" || parsed.name.includes("Promo")) {
-              if (scraped.name) parsed.name = scraped.name;
+            const isPlaceholderName = !parsed.name || parsed.name === "Produk Shopee Promo" || parsed.name.includes("Promo");
+            if (isPlaceholderName && scraped.name) {
+              parsed.name = scraped.name;
             }
-            if (!parsed.price && scraped.price) {
+            const isPlaceholderPrice = !parsed.price || /^cek promo$/i.test(String(parsed.price));
+            if (isPlaceholderPrice && scraped.price && !/^cek promo$/i.test(scraped.price)) {
               parsed.price = scraped.price;
             }
+            console.log(`[WEBHOOK] Scraped -> name="${scraped.name ?? ''}" price="${scraped.price ?? ''}" image="${scraped.imageUrl ?? ''}"`);
           } catch (e) {
             console.warn('[WEBHOOK] Marketplace scrape failed:', e);
           }
@@ -259,6 +262,8 @@ export async function POST(request: Request) {
         if (!finalImageUrl) {
           finalImageUrl = uploadedTelegramImageUrl || parsed.imageUrl || null;
         }
+
+        await sendTelegramMessage(token, chatId, `📦 *Produk Terdeteksi!*\nNama: ${parsed.name}\nHarga: Rp ${parsed.price}\n\n⚙️ Memasukkan ke Pipeline Engine...`);
 
         const product = await prisma.product.create({
           data: {
