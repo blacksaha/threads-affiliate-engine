@@ -1,7 +1,13 @@
 import { NextResponse } from 'next/server';
+import { auth } from '@/lib/auth';
 import { scrapeMarketplaceProduct } from '@/lib/shopee';
 
 export async function POST(request: Request) {
+  // Scraping hits third-party sites on our behalf, so only signed-in dashboard
+  // users may trigger it. The Telegram intake calls the library directly.
+  const session = await auth();
+  if (!session?.user?.id) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+
   try {
     const { url } = await request.json();
     if (!url) {
