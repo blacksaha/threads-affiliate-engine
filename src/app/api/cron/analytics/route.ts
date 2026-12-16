@@ -51,6 +51,20 @@ export async function GET(request: Request) {
   const startedAt = Date.now();
   const staleBefore = new Date(startedAt - STALE_AFTER_MS);
 
+  // Counts how many published posts are still due a refresh. Used both before
+  // the loop (to report the size of the backlog) and after it (to report what
+  // is left for the next tick).
+  const countDuePosts = () =>
+    prisma.contentPost.count({
+      where: {
+        status: 'PUBLISHED',
+        OR: [
+          { analytics: { is: null } },
+          { analytics: { lastSyncedAt: { lt: staleBefore } } },
+        ],
+      },
+    });
+
   // Bounded, stalest-first slice: only posts that are due a refresh. Posts
   // without an analytics row yet, or whose last sync is older than an hour,
   // come first so the feedback loop keeps rotating through the whole backlog
@@ -74,8 +88,12 @@ export async function GET(request: Request) {
     return NextResponse.json({
       status: 'idle',
       message: 'No published posts to analyze yet.',
+      synced: 0,
+      remaining: 0,
     });
   }
+
+  const dueAtStart = await countDuePosts();
 
   // Note: We don't fetch a global settings object anymore because we do it per-post.
   // We keep results array for tracking synced items
@@ -216,17 +234,25 @@ export async function GET(request: Request) {
     results.push({ postId: post.id, isTopPerformer, engagementRate });
   }
 
+  // What is left for the next tick: posts still stale (not refreshed by this
+  // run) out of the ones that were due when it started.
+  const remaining = Math.max(0, dueAtStart - results.length);
+  const elapsedMs = Date.now() - startedAt;
+
   await prisma.systemLog.create({
     data: {
       level: 'INFO',
       source: 'ANALYTICS_ENGINE',
-      message: `Performance analytics synced for ${results.length} published post(s). Feedback loop updated.`,
+      message: `Performance analytics synced for ${results.length} published post(s). ${remaining} post(s) still due. Feedback loop updated in ${elapsedMs}ms.`,
     },
   });
 
   return NextResponse.json({
     status: 'success',
     synced: results.length,
+    remaining,
+    dueAtStart,
+    elapsedMs,
     results,
   });
 }
