@@ -85,11 +85,16 @@ export async function scrapeShopeePage(url: string): Promise<ShopeeScrapeResult>
       if (previewRes.ok) {
         const previewHtml = await previewRes.text();
         const previewTitle = readOgTag(previewHtml, "og:title");
+        const previewDescription = readOgTag(previewHtml, "og:description");
         const previewImage = readOgTag(previewHtml, "og:image");
-        const isGenericPreview = !previewTitle || previewTitle.includes("Situs Belanja Online Terlengkap");
+        const titleName = cleanTitleFromOG(previewTitle);
+        const descriptionName = cleanNameFromDescription(previewDescription);
+        // Prefer the description when it carries the untruncated name.
+        const bestName = descriptionName.length > titleName.length ? descriptionName : titleName;
+        const isGenericPreview = !bestName || bestName.includes("Situs Belanja Online Terlengkap");
         console.log(`[SHOPEE SCRAPER] Share preview HTTP ${previewRes.status} | title="${previewTitle.slice(0, 80)}"`);
         if (!isGenericPreview) {
-          const cleanName = cleanTitleFromOG(previewTitle);
+          const cleanName = bestName;
           console.log(`[SHOPEE SCRAPER SUCCESS] Share preview: "${cleanName}" | Image: ${previewImage}`);
           return {
             name: cleanName,
@@ -200,7 +205,18 @@ function cleanTitleFromOG(title: string): string {
   return decodeHtmlEntities(title)
     .replace(/^Jual\s+/i, "")
     .replace(/\|\s*Shopee\s*Indonesia.*$/i, "")
+    // Shopee truncates long titles: "NAME |...". Drop the marker so the
+    // untruncated description can win the length comparison.
+    .replace(/\s*\|?\s*\.{2,}$/, "")
     .trim();
+}
+
+// og:title is truncated by Shopee ("... | KERATIN..."), while the description
+// carries the full product name as "Beli <name> Terbaru Harga Murah di Shopee".
+function cleanNameFromDescription(description: string): string {
+  const decoded = decodeHtmlEntities(description || "");
+  const match = decoded.match(/^Beli\s+(.+?)\s+Terbaru Harga Murah di Shopee/i);
+  return match ? match[1].trim() : "";
 }
 
 /**
