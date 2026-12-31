@@ -2,6 +2,11 @@ import { prisma } from './prisma';
 import { publishThreadChain } from './threads';
 import { getPublicImageUrl } from './public-image';
 
+// External APIs can stall; never let a single call hold a cron tick open.
+function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit = {}, ms = 20000) {
+  return fetch(input, { ...init, signal: init.signal ?? AbortSignal.timeout(ms) });
+}
+
 export interface MultiPlatformResult {
   threads?: { success: boolean; id?: string; error?: string };
   facebook?: { success: boolean; id?: string; error?: string };
@@ -29,7 +34,7 @@ export async function publishToFacebook(
     let activeToken = accessToken;
     if (appId && appSecret) {
       try {
-        const exchangeRes = await fetch(`https://graph.facebook.com/v19.0/oauth/access_token?grant_type=fb_exchange_token&client_id=${appId}&client_secret=${appSecret}&fb_exchange_token=${accessToken}`);
+        const exchangeRes = await fetchWithTimeout(`https://graph.facebook.com/v19.0/oauth/access_token?grant_type=fb_exchange_token&client_id=${appId}&client_secret=${appSecret}&fb_exchange_token=${accessToken}`);
         const exchangeData = await exchangeRes.json();
         if (exchangeData.access_token) {
           activeToken = exchangeData.access_token;
@@ -40,7 +45,7 @@ export async function publishToFacebook(
     }
 
     // Validasi token ke Graph API sebelum posting (mengembalikan error jika expired/invalid)
-    const tokenDebugRes = await fetch(`https://graph.facebook.com/v19.0/me?access_token=${activeToken}&fields=id`);
+    const tokenDebugRes = await fetchWithTimeout(`https://graph.facebook.com/v19.0/me?access_token=${activeToken}&fields=id`);
     const tokenDebugData = await tokenDebugRes.json();
     if (tokenDebugData.error) {
       return { success: false, error: `Token invalid/expired: ${tokenDebugData.error.message}` };
@@ -67,7 +72,7 @@ export async function publishToFacebook(
       url = `https://graph.facebook.com/v19.0/${pageId}/feed`;
     }
 
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams(body),
@@ -81,7 +86,7 @@ export async function publishToFacebook(
       console.warn(`[FACEBOOK] Photo post failed (${JSON.stringify(data)}). Retrying as plain text feed post.`);
       const fallbackUrl = `https://graph.facebook.com/v19.0/${pageId}/feed`;
       const fallbackBody = { message, access_token: accessToken };
-      const fallbackRes = await fetch(fallbackUrl, {
+      const fallbackRes = await fetchWithTimeout(fallbackUrl, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams(fallbackBody),
@@ -103,7 +108,7 @@ export async function publishToFacebook(
         await new Promise(resolve => setTimeout(resolve, 3000));
         
         const commentMsg = `Beli di mana? Link produk promo official ada di sini ya kak: 👇\n${commentLink}`;
-        const commentRes = await fetch(`https://graph.facebook.com/v19.0/${createdPostId}/comments`, {
+        const commentRes = await fetchWithTimeout(`https://graph.facebook.com/v19.0/${createdPostId}/comments`, {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({
@@ -158,7 +163,7 @@ export async function refreshXAccessToken(account: {
       client_id: clientId,
     });
 
-    const res = await fetch("https://api.twitter.com/2/oauth2/token", {
+    const res = await fetchWithTimeout("https://api.twitter.com/2/oauth2/token", {
       method: "POST",
       headers,
       body: bodyParams,
@@ -198,7 +203,7 @@ export async function publishToX(
     }
 
     // Twitter standard post endpoint (API v2)
-    const res = await fetch("https://api.twitter.com/2/tweets", {
+    const res = await fetchWithTimeout("https://api.twitter.com/2/tweets", {
       method: "POST",
       headers: {
         "Authorization": `Bearer ${accessToken}`,

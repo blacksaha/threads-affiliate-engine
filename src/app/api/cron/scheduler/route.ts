@@ -45,6 +45,10 @@ export async function GET(request: Request) {
     }
   }
 
+  const startedAt = Date.now();
+  const TIME_BUDGET_MS = 45000; // answer well before the caller's 60s timeout
+  const RECOVERY_CUTOFF_MS = 20000; // only start an AI recovery with time to spare
+
   const now = new Date();
 
   // 0. Recover any jobs stuck in PROCESSING for more than 5 minutes
@@ -76,6 +80,11 @@ export async function GET(request: Request) {
   const results = [];
 
   for (const job of jobsToProcess) {
+    // Leave time to persist state and answer before the caller gives up.
+    if (Date.now() - startedAt > TIME_BUDGET_MS - 15000) {
+      console.warn('[SCHEDULER] Time budget reached; deferring remaining jobs to the next tick.');
+      break;
+    }
     // 2. Check if the job's owner has automation enabled
     const ownerSettings = await prisma.automationSettings.findUnique({
       where: { userId: job.userId },
@@ -222,7 +231,7 @@ export async function GET(request: Request) {
   let recoveredCount = 0;
   try {
     // Only attempt recovery if we have spare time and capacity
-    if (jobsToProcess.length < 5) {
+    if (jobsToProcess.length < 5 && Date.now() - startedAt < RECOVERY_CUTOFF_MS) {
       // Find active products that have NO posts (aborted by timeout) OR only FAILED posts
       const failedProductsToRecover = await prisma.product.findMany({
         where: {
@@ -244,7 +253,17 @@ export async function GET(request: Request) {
         if (ownerSettings?.enabled && ownerSettings?.autoRegenerate) {
           console.log(`[SCHEDULER] Auto-recovering pipeline for product: ${prod.name}`);
           const { runProductPipeline } = await import('@/lib/pipeline');
-          const res = await runProductPipeline(prod.id, prod.userId);
+          // Race the pipeline against the remaining budget so this route always
+          // answers; the pipeline stops before writing once its deadline passes.
+          const remainingMs = Math.max(1000, startedAt + TIME_BUDGET_MS - Date.now());
+          const res = await Promise.race([
+            runProductPipeline(prod.id, prod.userId, undefined, startedAt + TIME_BUDGET_MS),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), remainingMs)),
+          ]);
+          if (!res) {
+            console.warn('[SCHEDULER] Recovery pipeline exceeded the tick budget; deferring to the next tick.');
+            continue;
+          }
           recoveredCount++;
 
           // Beritahu pengguna via Telegram jika berhasil pulih
@@ -275,6 +294,7 @@ export async function GET(request: Request) {
     status: 'processed',
     processedCount: results.length,
     recoveredCount,
+    elapsedMs: Date.now() - startedAt,
     results,
   });
 }

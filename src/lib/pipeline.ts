@@ -49,7 +49,12 @@ export async function calculateNextScheduleSlot(userId: string): Promise<Date> {
  * Hands-Off Full Automation Pipeline:
  * Product -> Analysis -> Angle -> AI Generation -> Anti-Repetition -> Quality Check -> Auto-Schedule
  */
-export async function runProductPipeline(productId: string, userId = 'default_user', themeOverride?: string) {
+export async function runProductPipeline(productId: string, userId = 'default_user', themeOverride?: string, deadline?: number) {
+  // Nothing to do (and nothing to write) when the tick's budget is already spent.
+  if (deadline && Date.now() >= deadline) {
+    return { success: false, reason: 'deadline' };
+  }
+
   const product = await prisma.product.findUnique({
     where: { id: productId },
     include: { angles: true },
@@ -110,6 +115,12 @@ export async function runProductPipeline(productId: string, userId = 'default_us
   let lastErrorReason = '';
 
   while (attempt < maxAttempts) {
+    // The cron tick has a hard budget: never start work that cannot finish in time.
+    if (deadline && Date.now() >= deadline) {
+      console.warn(`[PIPELINE] Deadline reached before attempt ${attempt + 1}; deferring to the next tick.`);
+      return { success: false, reason: 'deadline' };
+    }
+
     attempt++;
     console.log(`[PIPELINE] Attempt ${attempt}/${maxAttempts} for product: ${product.name} | Theme: ${themeOverride || 'None'}`);
 
@@ -162,6 +173,11 @@ export async function runProductPipeline(productId: string, userId = 'default_us
       lastErrorReason = err instanceof Error ? err.message : String(err);
       console.error(`[PIPELINE] Error in generation attempt ${attempt}:`, err);
     }
+  }
+
+  // A deadline hit mid-attempt must not leave a FAILED post behind.
+  if (deadline && Date.now() >= deadline) {
+    return { success: false, reason: 'deadline' };
   }
 
   // If failed all attempts

@@ -1,3 +1,8 @@
+// External APIs can stall; never let a single call hold a cron tick open.
+function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit = {}, ms = 20000) {
+  return fetch(input, { ...init, signal: init.signal ?? AbortSignal.timeout(ms) });
+}
+
 export interface PublishResult {
   success: boolean;
   publishedId?: string;
@@ -42,7 +47,7 @@ export async function publishThreadChain(
         createBody.reply_to_id = replyToId;
       }
 
-      const createRes = await fetch(createUrl, {
+      const createRes = await fetchWithTimeout(createUrl, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams(createBody),
@@ -61,7 +66,7 @@ export async function publishThreadChain(
           };
           if (replyToId) retryBody.reply_to_id = replyToId;
 
-          const retryRes = await fetch(createUrl, {
+          const retryRes = await fetchWithTimeout(createUrl, {
             method: "POST",
             headers: { "Content-Type": "application/x-www-form-urlencoded" },
             body: new URLSearchParams(retryBody),
@@ -71,7 +76,7 @@ export async function publishThreadChain(
             const retryContainerId = retryData.id;
             await new Promise((resolve) => setTimeout(resolve, 1000));
             const retryPublishUrl = `https://graph.threads.net/v1.0/${userId}/threads_publish`;
-            const retryPublishRes = await fetch(retryPublishUrl, {
+            const retryPublishRes = await fetchWithTimeout(retryPublishUrl, {
               method: "POST",
               headers: { "Content-Type": "application/x-www-form-urlencoded" },
               body: new URLSearchParams({ creation_id: retryContainerId, access_token: accessToken }),
@@ -98,7 +103,7 @@ export async function publishThreadChain(
 
       // Step 2: Publish Container
       const publishUrl = `https://graph.threads.net/v1.0/${userId}/threads_publish`;
-      const publishRes = await fetch(publishUrl, {
+      const publishRes = await fetchWithTimeout(publishUrl, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
