@@ -256,10 +256,14 @@ export async function GET(request: Request) {
           // Race the pipeline against the remaining budget so this route always
           // answers; the pipeline stops before writing once its deadline passes.
           const remainingMs = Math.max(1000, startedAt + TIME_BUDGET_MS - Date.now());
+          let budgetTimer: ReturnType<typeof setTimeout> | undefined;
           const res = await Promise.race([
             runProductPipeline(prod.id, prod.userId, undefined, startedAt + TIME_BUDGET_MS),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), remainingMs)),
+            new Promise<null>((resolve) => {
+              budgetTimer = setTimeout(() => resolve(null), remainingMs);
+            }),
           ]);
+          clearTimeout(budgetTimer);
           if (!res) {
             console.warn('[SCHEDULER] Recovery pipeline exceeded the tick budget; deferring to the next tick.');
             continue;
