@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { publishThreadChain } from '@/lib/threads';
+import { refreshThreadsTokensIfDue } from '@/lib/threads-token';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60; // Allow 60s for batch processing and publishing
@@ -48,6 +49,14 @@ export async function GET(request: Request) {
   const startedAt = Date.now();
   const TIME_BUDGET_MS = 45000; // answer well before the caller's 60s timeout
   const RECOVERY_CUTOFF_MS = 20000; // only start an AI recovery with time to spare
+
+  // Keep the stored Threads tokens alive (once a day per user, never fatal for the tick).
+  try {
+    const tokenRefresh = await refreshThreadsTokensIfDue();
+    if (tokenRefresh.length) console.log('[SCHEDULER] Threads token maintenance:', JSON.stringify(tokenRefresh));
+  } catch (e) {
+    console.error('[SCHEDULER] Threads token maintenance failed:', e);
+  }
 
   const now = new Date();
 
